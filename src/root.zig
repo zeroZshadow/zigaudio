@@ -202,19 +202,6 @@ pub const DecoderReader = struct {
     };
 };
 
-/// Create a streaming decoder from a file path with automatic format detection.
-/// The decoder can read PCM samples incrementally without loading the entire file.
-/// Returns a decoder that must be cleaned up with decoder.deinit(allocator).
-pub fn fromPath(allocator: std.mem.Allocator, path: []const u8) !*Decoder {
-    const br = try allocator.create(BitReader);
-    errdefer allocator.destroy(br);
-
-    br.* = try BitReader.initFromFile(allocator, path);
-    errdefer br.deinit();
-
-    return try format.openDecoder(allocator, br);
-}
-
 /// Create a streaming decoder from an in-memory buffer with automatic format detection.
 /// Useful for embedded audio or pre-loaded data.
 /// Returns a decoder that must be cleaned up with decoder.deinit(allocator).
@@ -228,43 +215,16 @@ pub fn fromMemory(allocator: std.mem.Allocator, data: []const u8) !*Decoder {
     return try format.openDecoder(allocator, br);
 }
 
-// Legacy aliases for backwards compatibility
-pub const openFile = fromPath;
-pub const openMemory = fromMemory;
-
-/// Probe file format without opening decoder
-pub fn probeFile(allocator: std.mem.Allocator, path: []const u8) !Id {
-    var br = try BitReader.initFromFile(allocator, path);
-    defer br.deinit();
-    return (try format.probe(&br)) orelse error.Unsupported;
-}
-
 /// Probe memory buffer format
 pub fn probeMemory(allocator: std.mem.Allocator, data: []const u8) !Id {
     var br = BitReader.initFromMemory(allocator, data);
     return (try format.probe(&br)) orelse error.Unsupported;
 }
 
-/// Get audio info from file without full decode
-pub fn infoFile(allocator: std.mem.Allocator, path: []const u8) !AudioInfo {
-    var br = try BitReader.initFromFile(allocator, path);
-    defer br.deinit();
-    return format.getInfo(&br);
-}
-
 /// Get audio info from memory
 pub fn infoMemory(allocator: std.mem.Allocator, data: []const u8) !AudioInfo {
     var br = BitReader.initFromMemory(allocator, data);
     return format.getInfo(&br);
-}
-
-/// Decode entire file into memory as i16 PCM.
-/// Convenience function that opens a decoder and reads all audio data.
-/// For streaming or partial decoding, use fromPath() and decoder methods instead.
-pub fn decodeFile(allocator: std.mem.Allocator, path: []const u8) !Audio {
-    const decoder = try fromPath(allocator, path);
-    defer decoder.deinit(allocator);
-    return try decoder.toAudio(allocator);
 }
 
 /// Decode memory buffer into i16 PCM.
@@ -276,24 +236,7 @@ pub fn decodeMemory(allocator: std.mem.Allocator, data: []const u8) !Audio {
     return try decoder.toAudio(allocator);
 }
 
-/// Encode managed audio to a file on disk using the requested format.
-pub fn encodeToPath(id: Id, path: []const u8, audio: *const Audio) WriteError!void {
-    const file = try std.fs.cwd().createFile(path, .{ .truncate = true });
-    defer file.close();
-
-    var buffer: [4096]u8 = undefined;
-    var file_writer = file.writer(&buffer);
-
-    try format.encode(id, &file_writer.interface, audio);
-    try file_writer.interface.flush();
-}
-
 test {
     @import("std").testing.refAllDecls(@This());
     _ = @import("qoa_test.zig");
-    _ = @import("wav_test.zig");
-    _ = @import("aac_test.zig");
-    _ = @import("flac_test.zig");
-    _ = @import("mp3/tests.zig");
-    _ = @import("vorbis_test.zig");
 }

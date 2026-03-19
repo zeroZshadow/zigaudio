@@ -4,22 +4,12 @@ const BitReader = @import("BitReader.zig");
 
 // Simplified format registry - only WAV for now during migration
 pub const supported_formats: []const VTable = &[_]VTable{
-    @import("wav.zig").vtable,
-    @import("flac.zig").vtable,
-    @import("aac.zig").vtable,
-    @import("mp3.zig").vtable,
     @import("qoa.zig").vtable,
-    @import("vorbis.zig").vtable,
 };
 
 pub const Id = enum {
     unknown,
     qoa,
-    wav,
-    flac,
-    mp3,
-    aac,
-    vorbis,
 };
 
 /// Unified decoder interface - all formats implement this

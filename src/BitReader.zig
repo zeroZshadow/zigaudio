@@ -12,8 +12,6 @@ append_list: ?std.ArrayList(u8) = null,
 append_ended: bool = false,
 // cached total size when known (file or fixed memory)
 total_size: ?usize = null,
-// internal file handle (for file mode)
-file: ?std.fs.File = null,
 // storage owned by this reader when streaming from a file
 owned_buffer: ?[]u8 = null,
 
@@ -28,24 +26,6 @@ pub fn init(allocator: std.mem.Allocator, buffer: []u8) BitReader {
         .allocator = allocator,
         .total_size = null,
     };
-}
-
-pub fn initFromFile(allocator: std.mem.Allocator, filename: []const u8) !BitReader {
-    const file = try std.fs.cwd().openFile(filename, .{});
-    errdefer file.close();
-
-    const initial_capacity: usize = 64 * 1024;
-    const buffer = try allocator.alloc(u8, initial_capacity);
-    errdefer allocator.free(buffer);
-
-    var bit_reader = BitReader.init(allocator, buffer);
-    bit_reader.reader.seek = 0;
-    bit_reader.reader.end = 0;
-    bit_reader.file = file;
-    bit_reader.owned_buffer = buffer;
-    bit_reader.total_size = @intCast(try file.getEndPos());
-    try file.seekTo(0);
-    return bit_reader;
 }
 
 pub fn initFromMemory(allocator: std.mem.Allocator, data: []const u8) BitReader {
@@ -80,9 +60,6 @@ pub fn append(self: *BitReader, data: []const u8) !void {
 }
 
 pub fn deinit(self: *BitReader) void {
-    if (self.file) |file| {
-        file.close();
-    }
     if (self.owned_buffer) |buffer| {
         self.allocator.free(buffer);
         self.owned_buffer = null;
@@ -101,26 +78,6 @@ pub fn has(self: *BitReader, bit_count: usize) !bool {
     const available_bits = total_bits - self.bit_index;
 
     if (available_bits >= bit_count) return true;
-
-    if (self.file == null) {
-        return false;
-    }
-
-    // Try to fill more data via std.Io.Reader; treat EndOfStream as "no more bytes"
-    self.reader.fillMore() catch |err| switch (err) {
-        error.EndOfStream => {},
-        else => return err,
-    };
-
-    const new_available_bytes = self.reader.end - self.reader.seek;
-    const new_total_bits = new_available_bytes << 3;
-    if (self.bit_index > new_total_bits) return false;
-    const new_available_bits = new_total_bits - self.bit_index;
-    if (new_available_bits >= bit_count) return true;
-
-    if (self.file != null and new_available_bytes == available_bytes) {
-        return false;
-    }
 
     return false;
 }
@@ -186,22 +143,6 @@ pub fn tell(self: *BitReader) usize {
 }
 
 pub fn seekTo(self: *BitReader, pos: usize) void {
-    if (self.file) |*file| {
-        file.seekTo(@intCast(pos)) catch {
-            // leave position unchanged on error
-        };
-        self.reader.seek = 0;
-        self.reader.end = 0;
-        if (self.owned_buffer) |buffer| {
-            const to_fill = @min(buffer.len, self.total_size orelse buffer.len);
-            const filled = file.read(buffer[0..to_fill]) catch 0;
-            self.reader.buffer = buffer;
-            self.reader.end = filled;
-        }
-        self.bit_index = 0;
-        return;
-    }
-
     self.reader.seek = pos;
     self.bit_index = 0;
     if (self.append_list != null) {
@@ -274,9 +215,6 @@ pub fn findStartCode(self: *BitReader, code: u8) ?u8 {
     while (true) {
         const current = self.nextStartCode();
         if (current == null or current.? == code) return current;
-        if (self.file != null and self.reader.seek == self.reader.end) {
-            return null;
-        }
     }
     return null;
 }
@@ -297,12 +235,6 @@ pub fn discardReadBytes(self: *BitReader) void {
     }
 
     if (self.reader.seek == 0) return;
-
-    if (self.file != null) {
-        self.reader.seek = 0;
-        self.reader.end = 0;
-        return;
-    }
 
     if (self.append_list) |*list| {
         const consumed = self.reader.seek;
@@ -354,7 +286,7 @@ pub fn clone(self: *const BitReader, allocator: std.mem.Allocator) !BitReader {
         cloned.reader.seek = self.reader.seek;
         cloned.reader.end = self.reader.end;
         cloned.owned_buffer = copy;
-    } else if (self.file == null) {
+    } else {
         const slice = self.reader.buffer[self.reader.seek..self.reader.end];
         if (slice.len > 0) {
             const copy = try allocator.alloc(u8, slice.len);
@@ -370,7 +302,6 @@ pub fn clone(self: *const BitReader, allocator: std.mem.Allocator) !BitReader {
         }
     }
 
-    cloned.file = null;
     return cloned;
 }
 
@@ -394,132 +325,42 @@ const vtable = std.Io.Reader.VTable{
 };
 
 fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
-    const self: *BitReader = @fieldParentPtr("reader", r);
-    if (self.file) |file| {
-        // File mode - read from file and write to writer
-        var buffer: [4096]u8 = undefined;
-        var total_written: usize = 0;
-        while (total_written < @intFromEnum(limit)) {
-            const bytes_read = file.read(buffer[0..]) catch |err| switch (err) {
-                else => return error.ReadFailed,
-            };
-            if (bytes_read == 0) break;
-            const to_write = @min(bytes_read, @intFromEnum(limit) - total_written);
-            _ = w.write(buffer[0..to_write]) catch |err| switch (err) {
-                else => return error.WriteFailed,
-            };
-            total_written += to_write;
-        }
-        return total_written;
-    } else {
-        // Memory mode - use r.buffer directly
-        const available = r.end - r.seek;
-        const to_stream = @min(available, @intFromEnum(limit));
-        if (to_stream > 0) {
-            _ = w.write(r.buffer[r.seek .. r.seek + to_stream]) catch |err| switch (err) {
-                else => return error.WriteFailed,
-            };
-            r.seek += to_stream;
-        }
-        return to_stream;
+    // Memory mode - use r.buffer directly
+    const available = r.end - r.seek;
+    const to_stream = @min(available, @intFromEnum(limit));
+    if (to_stream > 0) {
+        _ = w.write(r.buffer[r.seek .. r.seek + to_stream]) catch |err| switch (err) {
+            else => return error.WriteFailed,
+        };
+        r.seek += to_stream;
     }
+    return to_stream;
 }
 
 fn discard(r: *std.Io.Reader, limit: std.Io.Limit) std.Io.Reader.Error!usize {
-    const self: *BitReader = @fieldParentPtr("reader", r);
-    if (self.file) |file| {
-        // File mode - seek forward
-        _ = file.getPos() catch |err| switch (err) {
-            else => return error.ReadFailed,
-        };
-        file.seekBy(@intCast(@intFromEnum(limit))) catch |err| switch (err) {
-            else => return error.ReadFailed,
-        };
-        return @intFromEnum(limit);
-    } else {
-        // Memory mode - advance seek position in r
-        const available = r.end - r.seek;
-        const to_discard = @min(available, @intFromEnum(limit));
-        r.seek += to_discard;
-        return to_discard;
-    }
+    // Memory mode - advance seek position in r
+    const available = r.end - r.seek;
+    const to_discard = @min(available, @intFromEnum(limit));
+    r.seek += to_discard;
+    return to_discard;
 }
 
 fn readVec(r: *std.Io.Reader, data: [][]u8) std.Io.Reader.Error!usize {
-    const self: *BitReader = @fieldParentPtr("reader", r);
-    if (self.file) |file| {
-        var vec_storage: [8][]u8 = undefined;
-        const dest_count, const data_size = try r.writableVector(&vec_storage, data);
-        const dest = vec_storage[0..dest_count];
-
-        var total_read: usize = 0;
-        for (dest) |slice| {
-            if (slice.len == 0) continue;
-            const bytes_read = file.read(slice) catch {
-                return error.ReadFailed;
-            };
-            total_read += bytes_read;
-            if (bytes_read < slice.len) {
-                if (total_read > data_size) {
-                    r.end += total_read - data_size;
-                }
-                if (total_read == 0) return error.EndOfStream;
-                return total_read;
-            }
-        }
-
-        if (total_read == 0) return error.EndOfStream;
-        if (total_read > data_size) {
-            r.end += total_read - data_size;
-        }
-        return total_read;
-    } else {
-        // Memory mode - read from r.buffer
-        var total_read: usize = 0;
-        for (data) |slice| {
-            const available = r.end - r.seek;
-            if (available == 0) break;
-            const to_read = @min(available, slice.len);
-            @memcpy(slice[0..to_read], r.buffer[r.seek .. r.seek + to_read]);
-            r.seek += to_read;
-            total_read += to_read;
-            if (to_read < slice.len) break;
-        }
-        return total_read;
+    // Memory mode - read from r.buffer
+    var total_read: usize = 0;
+    for (data) |slice| {
+        const available = r.end - r.seek;
+        if (available == 0) break;
+        const to_read = @min(available, slice.len);
+        @memcpy(slice[0..to_read], r.buffer[r.seek .. r.seek + to_read]);
+        r.seek += to_read;
+        total_read += to_read;
+        if (to_read < slice.len) break;
     }
+    return total_read;
 }
 
 fn rebase(r: *std.Io.Reader, capacity: usize) std.Io.Reader.RebaseError!void {
-    const self: *BitReader = @fieldParentPtr("reader", r);
-    if (self.file) |_| {
-        const tail_len = r.end - r.seek;
-        const required = tail_len + capacity;
-
-        if (self.owned_buffer) |buffer| {
-            var current = buffer;
-            if (required > current.len) {
-                var new_capacity = current.len;
-                if (new_capacity == 0) new_capacity = capacity;
-                while (new_capacity < required) {
-                    new_capacity *= 2;
-                }
-                current = try reallocOwnedBuffer(self, current, new_capacity);
-                self.owned_buffer = current;
-                self.reader.buffer = current;
-            }
-        } else if (required > self.reader.buffer.len) {
-            return error.EndOfStream;
-        }
-
-        if (tail_len > 0 and r.seek != 0) {
-            const src = self.reader.buffer[r.seek .. r.seek + tail_len];
-            std.mem.copyForwards(u8, self.reader.buffer[0..tail_len], src);
-        }
-        r.seek = 0;
-        r.end = tail_len;
-        return;
-    }
-
     return std.Io.Reader.defaultRebase(r, capacity);
 }
 
